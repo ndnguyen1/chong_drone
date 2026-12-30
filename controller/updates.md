@@ -213,3 +213,130 @@ Permissions to reason about: `r` read, `w` write, `x` execute — flash vs RAM d
 
 **Immediate next action:** learner writes the `MEMORY` block (real names, addresses,
 lengths, reasoned permissions) → Claude checks it → then move on to `SECTIONS`.
+
+---
+
+# 2026-12-21 — Workspace standardized; build green; clock driver written
+
+## Where we are
+- Linker/Makefile/main/UART done and **build passes** (`make -C controller` →
+  `firmware.elf` + `.bin`, FLASH ~5 KB, RAM ~432 B). Blinker/heartbeat removed;
+  `main()` calls `clock_init()` then `uart1_init()`, prints the boot banner +
+  `SYSCLK = 168000000 Hz`, idles. No board available — everything since the
+  linker script is **build-verified only** (theoretical until hardware arrives).
+- Drivers split into files per `AGENTS.md`: `uart.c`/`uart.h`, `clock.c`/`clock.h`.
+  `_init()` stub added in `main.c` (crti.o skipped by `-nostartfiles`; newlib
+  `__libc_init_array` needs it).
+- Toolchain installed: official Arm GNU Toolchain 15.2.rel1 tarball in `~/opt`
+  (Homebrew formula lacked newlib; cask needed sudo), binaries symlinked into
+  `/opt/homebrew/bin`; `dfu-util` 0.11 via brew. Makefile adds `-DHSE_VALUE=8000000U`.
+
+## Lessons added
+- **Clock tree (T003):** reset default is HSI 16 MHz internal RC — the 8 MHz HSE
+  crystal is NOT used until enabled. Path: HSE / PLLM=8 = 1 MHz → × PLLN=336 =
+  336 MHz VCO → / PLLP=2 = 168 MHz SYSCLK; PLLQ=7 (48 MHz USB, unused). Order:
+  enable HSE → wait HSERDY → flash 5 WS + caches → PLL config → PLLON wait PLLRDY →
+  AHB /1, APB1 /4 (42 MHz), APB2 /2 (84 MHz) → SW=PLL wait SWS → SystemCoreClock.
+  Gotcha: USART1 is on APB2, so BRR must use PCLK2 (84 MHz) — BRR = 84e6/115200 = 729
+  (register = USARTDIV × 16, encoded mantissa 45 + fraction 9/16 → 115,226 Hz).
+- **SPI1 + WHO_AM_I (T004) theory:** SPI is a 4-wire circular shift register (MOSI,
+  MISO, SCK, CS). SPI1 on PA5/6/7 (AF5), CS PA4 as GPIO output high; master, mode 0,
+  MSB first, 8-bit, software NSS (`SSM`/`SSI`), prescaler /128 → 656 kHz. Read =
+  CS low, send `0x75 | 0x80`, clock dummy byte, CS high. WHO_AM_I (0x75) expected
+  `0x47` proves the whole chain; 0x00/0xFF triage in `tests/README.md`. Still to
+  verify in datasheet: whether ICM-42688-P needs a dummy byte before read data.
+
+## Next
+Write `spi.c`/`spi.h` + WHO_AM_I read (T004); when board arrives, run T001→T004 on
+hardware. Detailed task briefs in `tasks/`, current state in `PROGRESS.md`.
+
+---
+
+# 2026-12-25 — T004 firmware: SPI1 driver + ICM-42688-P WHO_AM_I
+
+## Where we are
+- `spi.c`/`spi.h`: SPI1 master on PA5/6/7 (AF5), CS PA4 as software GPIO (driven high
+  before switching to output so it never glitches low). Mode 0, MSB first, 8-bit,
+  software NSS (`SSM`/`SSI`), BR /128 → 84 MHz / 128 ≈ 656 kHz.
+  `spi1_transfer()` writes DR, waits RXNE, reads DR.
+- `icm42688.c`/`icm42688.h`: `icm42688_who_am_i()` → CS low, send `0x75 | 0x80`,
+  send dummy `0x00` and capture MISO, CS high. Expect `0x47`.
+- `main.c` prints `ICM-42688-P WHO_AM_I = 0x.. (OK/unexpected)` after boot banner.
+- Makefile `C_SOURCES` updated. Build passes: text 5368 B, data 96 B, bss 336 B.
+
+## Lesson notes
+- SPI is a circular shift register: address byte (`bit7=1` = read) goes out on MOSI
+  while MISO is ignored; the slave shifts the register value out during the next
+  8 clocks, which the dummy `0x00` supplies.
+- Software CS: `BSRR` sets/clears PA4 without read-modify-write on ODR.
+- Datasheet PDF in `documentation/` is image-only (no text layer), so the
+  extra-dummy-byte question is settled experimentally on hardware: if WHO_AM_I
+  reads shifted/`0x00`, revisit `icm42688_read_reg()`.
+
+## Next
+T005 — IMU wake/config + burst-read gyro/accel (firmware, no board needed).
+
+---
+
+# 2026-12-25 — T005: configure ICM-42688-P and read gyro/accel
+
+## Where we are
+- `delay.c`/`delay.h`: `delay_us`/`delay_ms` busy-wait on DWT->CYCCNT
+  (enable TRCENA in DEMCR, then CYCCNTENA in DWT->CTRL).
+- `icm42688.c`: `icm42688_init()` = soft reset `DEVICE_CONFIG (0x01) = 0x01` + 2 ms;
+  `GYRO_CONFIG0 (0x4F) = 0x08` (±2000 dps, 100 Hz ODR); `ACCEL_CONFIG0 (0x50) = 0x28`
+  (±8 g, 100 Hz ODR); `PWR_MGMT0 (0x4E) = 0x0F` (gyro LN 11, accel LN 11, temp on);
+  wait 50 ms (45 ms gyro startup + 200 µs no-write rule).
+- `icm42688_read_raw()`: 14-byte burst from `0x1D` (TEMP 2, ACCEL 6, GYRO 6, big-endian
+  signed 16-bit). Conversion: gyro /16.4 → dps; accel /4096 → g; temp /132.48 + 25 → °C.
+- `main.c`: who_am_i + init + print loop at 10 Hz; Makefile adds `delay.c` and
+  `-u _printf_float`. Build passes: text 16492 B, data 460 B, bss 340 B (FLASH 16960 B).
+- Datasheet confirmed from OCR'd PDF: SPI read = address byte (`R/W=1` + 7-bit addr)
+  then data byte(s), no extra dummy byte — T004 framing was correct.
+
+## Lesson notes
+- Config registers can be written while sensors are OFF; power on last, then respect
+  the startup settle time before trusting data.
+- Register map summary (bank 0): `DEVICE_CONFIG 0x01`, `TEMP_DATA 0x1D-0x1E`,
+  `ACCEL_XYZ 0x1F-0x24`, `GYRO_XYZ 0x25-0x2A`, `PWR_MGMT0 0x4E`, `GYRO_CONFIG0 0x4F`,
+  `ACCEL_CONFIG0 0x50`, `WHO_AM_I 0x75`.
+- ODR codes: 0x06=1 kHz, 0x07=200 Hz, 0x08=100 Hz, 0x09=50 Hz. FS codes: gyro
+  0=±2000 dps … 3=±250; accel 0=±16 g, 1=±8 g, 2=±4 g, 3=±2 g.
+- `printf("%f")` with newlib-nano needs `-u _printf_float` at link time.
+
+## Next
+T006 — I2C1 driver + DPS310 product ID (`0x0D` → `0x10`), then pressure/temp.
+
+---
+
+# 2026-12-25 — T006: I2C1 driver + DPS310 barometer
+
+## Where we are
+- `i2c1.c`/`i2c1.h`: I2C1 polling master on PB8 (SCL)/PB9 (SDA), AF4, open-drain,
+  pull-up; APB1 clock enable; reset; `CR2.FREQ=42`, `CCR=210` (100 kHz Sm),
+  `TRISE=43`; `ACK=1`, `PE=1` last. `i2c1_write()` / `i2c1_read()` return
+  OK/NACK/TIMEOUT and implement the RM0090 1-, 2- and N-byte receive sequences
+  (repeated START for register reads). F405 has no I2C_FLTR register.
+- `dps310.c`/`dps310.h`: probe 0x77 then 0x76 for product ID 0x10; soft reset
+  0x0C=0x09 + 40 ms; wait COEF_RDY+SENSOR_RDY; read 18 coefficient bytes in two
+  9-byte bursts; `PRS_CFG=0x54`, `TMP_CFG=0x54|TMP_EXT`, `CFG_REG=0x0C`,
+  `MEAS_CFG=0x07` (continuous P+T); read 6 raw bytes and compensate:
+  Praw_sc=Praw/253952, Traw_sc=Traw/253952, pressure formula (Pa) /100 → hPa,
+  temperature = c0*0.5 + c1*Traw_sc.
+- `main.c`: initializes I2C1 + DPS310 after IMU and prints `BARO p=.. hPa t=.. C`
+  in the 10 Hz loop.
+- Build passes: text 18860 B, data 460 B, bss 380 B (FLASH 19328 B).
+- **Verification marker:** register map/formula came from known values and were
+  cross-checked against Betaflight `barometer_dps310.c`; the Infineon datasheet is
+  still missing from `documentation/` — verify before trusting absolute readings.
+
+## Lesson notes
+- I2C vs SPI: shared 2-wire open-drain bus, address-based, START/STOP framing,
+  ACK/NACK bit after every byte (no parity bit), master ACKs reads and NACKs the
+  last byte.
+- A "register read" is a write of the register address + repeated START + read.
+- Every flag wait needs a timeout; `AF` (NACK) is cleared by writing 0.
+- I2C1 is on APB1 (42 MHz), unlike SPI1/USART1 on APB2 (84 MHz).
+
+## Next
+T007 — combined telemetry loop (IMU + baro, steady 10–50 Hz).
